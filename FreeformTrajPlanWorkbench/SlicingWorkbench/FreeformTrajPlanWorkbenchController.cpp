@@ -1174,13 +1174,13 @@ m_uvPipeline.clearModel();
                 new QCheckBox(QStringLiteral("跟随喷涂距离"), dialog), new QDoubleSpinBox(dialog) };
             controls.enabled->setChecked(enabled);
             controls.follow->setChecked(follow);
-            controls.distance->setRange(0.0, 1000000.0);
+            controls.distance->setRange(-1000000.0, 1000000.0);
             controls.distance->setDecimals(3);
             controls.distance->setSuffix(QStringLiteral(" mm"));
-            controls.distance->setValue(follow ? std::abs(previous.offsetDistance) : std::abs(distance));
+            controls.distance->setValue(follow ? previous.offsetDistance : distance);
             controls.distance->setEnabled(enabled);
             controls.follow->setEnabled(enabled);
-            controls.distance->setToolTip(QStringLiteral("沿最终姿态法向计算喷涂距离；手动修改后不再跟随全局距离。关闭偏移时实际距离为 0，保留输入值。"));
+            controls.distance->setToolTip(QStringLiteral("沿最终姿态法向计算喷涂距离，负值使偏移方向反转。手动修改后不再跟随全局距离。关闭偏移时实际距离为 0，保留输入值。"));
             auto* row = new QWidget(dialog);
             auto* rowLayout = new QHBoxLayout(row);
             rowLayout->setContentsMargins(0, 0, 0, 0);
@@ -1197,7 +1197,7 @@ m_uvPipeline.clearModel();
             connect(controls.follow, &QCheckBox::toggled, dialog, [this, controls](bool on) {
                 if(on) {
                     const QSignalBlocker blocker(controls.distance);
-                    controls.distance->setValue(std::abs(m_generalData.trajData_.generationParams_.offsetDistance));
+                    controls.distance->setValue(m_generalData.trajData_.generationParams_.offsetDistance);
                 }
             });
             return controls;
