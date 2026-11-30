@@ -2172,6 +2172,7 @@ if(m_uvPlanning) {
                 point.time=source.time; point.velocity=source.velocity*m_algorithmToSceneScale; point.acceleration=source.acceleration*m_algorithmToSceneScale;
                 point.targetDistance=source.sprayDistance*m_algorithmToSceneScale;
                 point.targetNormal=-point.tcpPose.linear().col(2); point.sprayEnabled=source.sprayEnabled;
+                point.sourcePointRole = source.pointType;
                 point.pointType = source.pointType == 2 || !source.sprayEnabled
                     ? spraytrajectory::SprayPathPointType::AirMove : spraytrajectory::SprayPathPointType::Regular;
                 snapshot.trajectory.segments.back().points.push_back(std::move(point));
@@ -2194,6 +2195,7 @@ if(m_uvPlanning) {
                 point.velocity=(source.velocity>0?source.velocity:data.generationParams_.normalVelocity)*m_algorithmToSceneScale;
                 point.acceleration=source.acceleration*m_algorithmToSceneScale; point.targetDistance=source.spray_distance*m_algorithmToSceneScale;
                 point.sprayEnabled=true; point.workpieceRegionId=source.trajectory_index;
+                point.sourcePointRole = source.point_type;
                 if(source.point_type == 2) point.pointType = spraytrajectory::SprayPathPointType::AirMove;
                 if(i>0) {
                     const double sourceDt=source.timestamp-points[i-1].timestamp;
