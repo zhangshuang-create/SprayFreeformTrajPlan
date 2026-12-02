@@ -397,12 +397,20 @@ namespace smrobot::workbench::freeform
     {
         workflowPanel.arrangeWith(parameterPanel);
         QSettings settings;
-        m_generalData.trajData_.generationParams_.upperTransitionSmoothPose = settings.value("freeform/upperTransitionSmoothPose", false).toBool();
+        const bool legacyUpperOpposite = settings.value("freeform/upperTransitionSmoothPose", false).toBool();
+        const int upperPoseMode = settings.contains("freeform/upperTransitionPoseMode")
+            ? settings.value("freeform/upperTransitionPoseMode", 0).toInt()
+            : (legacyUpperOpposite ? 1 : 0);
+        m_generalData.trajData_.generationParams_.setUpperTransitionPoseMode(upperPoseMode);
         m_generalData.trajData_.generationParams_.upperTransitionOppositeOffset = settings.value("freeform/upperTransitionOppositeOffset", false).toBool();
         m_generalData.trajData_.generationParams_.upperTransitionNormalOffset = settings.value("freeform/upperTransitionNormalOffset", true).toBool();
         m_generalData.trajData_.generationParams_.upperTransitionFollowSprayDistance = settings.value("freeform/upperTransitionFollowSprayDistance", true).toBool();
         m_generalData.trajData_.generationParams_.upperTransitionSprayDistance = settings.value("freeform/upperTransitionSprayDistance", 1.0).toDouble();
-        m_generalData.trajData_.generationParams_.lowerTransitionSmoothPose = settings.value("freeform/lowerTransitionSmoothPose", false).toBool();
+        const bool legacyLowerOpposite = settings.value("freeform/lowerTransitionSmoothPose", false).toBool();
+        const int lowerPoseMode = settings.contains("freeform/lowerTransitionPoseMode")
+            ? settings.value("freeform/lowerTransitionPoseMode", 0).toInt()
+            : (legacyLowerOpposite ? 1 : 0);
+        m_generalData.trajData_.generationParams_.setLowerTransitionPoseMode(lowerPoseMode);
         m_generalData.trajData_.generationParams_.lowerTransitionOppositeOffset = settings.value("freeform/lowerTransitionOppositeOffset", false).toBool();
         m_generalData.trajData_.generationParams_.lowerTransitionNormalOffset = settings.value("freeform/lowerTransitionNormalOffset", true).toBool();
         m_generalData.trajData_.generationParams_.lowerTransitionFollowSprayDistance = settings.value("freeform/lowerTransitionFollowSprayDistance", true).toBool();
@@ -920,6 +928,60 @@ if(m_uvPlanning) {
                 m_algorithmToSceneScale);
         }
     }
+    bool FreeformTrajPlanWorkbenchController::ensureSlicing(QString& error)
+    {
+        const auto& slicing = m_generalData.slicingData_;
+        if(!slicing.cuttingPlanes_.empty() &&
+            slicing.cuttingPlanes_.size() == slicing.currentSliceResult_.internalBoundaries.size()) {
+            return true;
+        }
+
+        m_plan.clearCuttingPlanes(m_generalData);
+        if(!m_generalData.processingState_.isSTLProcessed) {
+            error = QStringLiteral("请先加载曲面规划工件。");
+            return false;
+        }
+        if(m_plan.generateCuttingPlanes(m_generalData)) return true;
+
+        m_plan.clearCuttingPlanes(m_generalData);
+        error = QStringLiteral("切片失败，请检查模型、切片层数和切片层间距（%1 mm）。")
+            .arg(m_generalData.boundaryData_.minStep_);
+        return false;
+    }
+
+    bool FreeformTrajPlanWorkbenchController::regenerateSlicingTrajectory(QString& error)
+    {
+        m_plan.clearTrajectoryData(m_generalData);
+        if(!ensureSlicing(error)) return false;
+
+        const auto& parameters = m_generalData.trajData_.generationParams_;
+        if(m_plan.generateMATLABTrajectory(m_generalData,
+            m_generalData.slicingData_.managedParams_.numTrajectories,
+            parameters.z1Offset, parameters.z2Offset, parameters.offsetDistance)) {
+            return true;
+        }
+
+        m_plan.clearTrajectoryData(m_generalData);
+        error = QStringLiteral("轨迹生成失败，请检查切片轮廓、轨迹间距和轨迹数量。");
+        return false;
+    }
+
+    void FreeformTrajPlanWorkbenchController::refreshSlicingWorkflow(bool trajectoryChanged)
+    {
+        if(trajectoryChanged) {
+            clearOverlay(m_context.visualizationViewport(), QStringLiteral("frameConfiguration"));
+            const auto& points = m_generalData.trajData_.trajectoryPoints_;
+            if(points.empty()) {
+                if(m_previewCleared) m_previewCleared();
+            } else if(m_previewUpdated) {
+                m_previewUpdated(m_renderer.makePreview(points));
+            }
+        }
+        setVisualizationVisibility(m_modelVisible, m_slicesVisible, m_trajectoriesVisible,
+            m_connectionsVisible, m_referenceLinesVisible);
+        publishSharedData();
+    }
+
     void FreeformTrajPlanWorkbenchController::requestWorkflowAction(
         spray_freeform_traj_plan::WorkflowAction action)
     {
@@ -942,10 +1004,14 @@ if(m_uvPlanning) {
             m_modelObjectId.clear();
         }
         bool success = true;
+        bool slicingChanged = false;
+        bool trajectoryChanged = false;
         QString message;
         switch(action) {
         case spray_freeform_traj_plan::WorkflowAction::StartSlicing:
-            success = m_plan.generateCuttingPlanes(m_generalData);
+            m_plan.clearCuttingPlanes(m_generalData);
+            slicingChanged = trajectoryChanged = true;
+            success = ensureSlicing(message);
             if(success) {
                 const QString method = m_generalData.slicingData_.currentSliceResult_.isBoundarylessFallback
                     ? QStringLiteral("非双边界 Z 向等距")
@@ -953,29 +1019,25 @@ if(m_uvPlanning) {
                         ? QStringLiteral("自适应") : QStringLiteral("等距"));
                 message = QStringLiteral("%1切片已完成：生成 %2 个切片层。").arg(
                     method).arg(m_generalData.slicingData_.cuttingPlanes_.size());
-            } else {
-                message = QStringLiteral("切片失败：模型顶点=%1，边界=%2，切片层间距=%3 mm。")
-                    .arg(m_generalData.modelDataManager_.mainModelData_.m_vertices.size() / 3)
-                    .arg(m_generalData.processingState_.isBoundaryDetected ? QStringLiteral("已识别") : QStringLiteral("未识别"))
-                    .arg(m_generalData.boundaryData_.minStep_);
             }
             break;
         case spray_freeform_traj_plan::WorkflowAction::GenerateTrajectory:
-            clearOverlay(m_context.visualizationViewport(), QStringLiteral("frameConfiguration"));
-            success = m_plan.generateMATLABTrajectory(m_generalData,
-                m_generalData.slicingData_.managedParams_.numTrajectories,
-                m_generalData.trajData_.generationParams_.z1Offset,
-                m_generalData.trajData_.generationParams_.z2Offset,
-                m_generalData.trajData_.generationParams_.offsetDistance);
-            message = success
-                ? QStringLiteral("轨迹已生成：%1 个轨迹点。").arg(m_generalData.trajData_.trajectoryPoints_.size())
-                : (m_generalData.slicingData_.currentSliceResult_.isBoundarylessFallback
-                    ? QStringLiteral("轨迹生成失败：请确认切片轮廓有效；轨迹数量至少为 2，支持奇偶数；0 按轨迹间距计算。")
-                    : QStringLiteral("轨迹生成失败：请先完成切片，并确认至少有一个有效切片轮廓。"));
+            slicingChanged = trajectoryChanged = true;
+            success = regenerateSlicingTrajectory(message);
+            if(success) {
+                message = QStringLiteral("轨迹已生成，共 %1 个轨迹点。")
+                    .arg(m_generalData.trajData_.trajectoryPoints_.size());
+            }
             break;
         case spray_freeform_traj_plan::WorkflowAction::ConnectTrajectory:
+            slicingChanged = true;
+            trajectoryChanged = m_generalData.trajData_.trajectoryPoints_.empty();
+            if(trajectoryChanged && !regenerateSlicingTrajectory(message)) {
+                success = false;
+                break;
+            }
             success = m_plan.connectTrajectoryPoints(m_generalData, ModelTrajPlan::ConnectionStrategy::BowPath);
-            message = success ? QStringLiteral("轨迹连线已生成。") : QStringLiteral("轨迹连线生成失败。");
+            message = success ? QStringLiteral("轨迹连接已重新生成。") : QStringLiteral("轨迹连接生成失败。");
             break;
         case spray_freeform_traj_plan::WorkflowAction::ExportTrajectory:
             success = false; message = QStringLiteral("请选择导出文件位置。"); break;
@@ -1001,7 +1063,16 @@ if(m_uvPlanning) {
             success=false; message=QStringLiteral("UV 规划未启用，请使用切片规划。"); break;
 #endif
         case spray_freeform_traj_plan::WorkflowAction::AdjustSlicing:
-            showSlicingAdjustDialog(); return;
+            if(m_generalData.slicingData_.cuttingPlanes_.empty()) {
+                success = ensureSlicing(message);
+                refreshSlicingWorkflow(true);
+                if(!success) {
+                    showResult(false, message);
+                    return;
+                }
+            }
+            showSlicingAdjustDialog();
+            return;
         case spray_freeform_traj_plan::WorkflowAction::TransformTrajectory:
             showTrajectoryTransformDialog(); return;
         case spray_freeform_traj_plan::WorkflowAction::ConfigureTrajectoryFrame:
@@ -1014,24 +1085,27 @@ m_uvPipeline.clearModel();
  m_modelPath.clear();
             message = QStringLiteral("模型数据已清除。"); break;
         case spray_freeform_traj_plan::WorkflowAction::ClearTrajectoryData:
-            m_generalData.trajData_.trajectoryPoints_.clear();
-            m_generalData.trajData_.connectionData_ = {};
-            m_generalData.processingState_.isTrajectoryGenerated = false;
+            m_plan.clearTrajectoryData(m_generalData);
+            slicingChanged = trajectoryChanged = true;
 
 #if BUILD_UV_TRAJ_PLAN
-m_uvPipeline.clearTrajectory();
+            m_uvPipeline.clearTrajectory();
 #endif
 
             message = QStringLiteral("轨迹数据已清除。"); break;
         case spray_freeform_traj_plan::WorkflowAction::ClearConnectionData:
-            m_generalData.trajData_.connectionData_ = {};
+            m_plan.clearConnectionData(m_generalData);
+            slicingChanged = true;
 #if BUILD_UV_TRAJ_PLAN
-m_uvPipeline.clearConnection();
+            m_uvPipeline.clearConnection();
 #endif
 
             message = QStringLiteral("轨迹连线已清除。"); break;
         case spray_freeform_traj_plan::WorkflowAction::ClearOtherData:
-            m_plan.clearCuttingPlanes(m_generalData); message = QStringLiteral("切片数据已清除。"); break;
+            m_plan.clearCuttingPlanes(m_generalData);
+            slicingChanged = trajectoryChanged = true;
+            message = QStringLiteral("切片数据已清除。");
+            break;
         case spray_freeform_traj_plan::WorkflowAction::ClearAllData:
             m_plan.clear(m_generalData);
 
@@ -1048,49 +1122,14 @@ m_uvPipeline.clearModel();
         if(clearsModelData && success) {
             m_workflowPanel.setModelPath(QString());
             refreshProjectModels();
-        }
-        if(action == spray_freeform_traj_plan::WorkflowAction::ClearTrajectoryData && success &&
-            m_previewCleared) {
-            m_previewCleared();
-        }
-        if(success && action == spray_freeform_traj_plan::WorkflowAction::StartSlicing) {
-            clearOverlay(m_context.visualizationViewport(), QStringLiteral("frameConfiguration"));
-            if(m_previewCleared) {
-                m_previewCleared();
-            }
-            clearOverlay(m_context.visualizationViewport(), QStringLiteral("connections"));
-            refreshSlicingOverlays();
-        }
-        if(success && action == spray_freeform_traj_plan::WorkflowAction::ConnectTrajectory) {
-            if(m_connectionsVisible) {
-                submitLineOverlay(m_context.visualizationViewport(), QStringLiteral("connections"),
-                    m_renderer.makeConnectionPreview(m_generalData.trajData_.connectionData_.connectionSegments_),
-                    m_algorithmToSceneScale);
-            }
-        }
-        if(success && (clearsModelData ||
-                              action == spray_freeform_traj_plan::WorkflowAction::ClearOtherData)) {
             clearAllOverlays(m_context.visualizationViewport());
+            if(m_previewCleared) m_previewCleared();
         }
-        if(success && action == spray_freeform_traj_plan::WorkflowAction::ClearConnectionData) {
-            clearOverlay(m_context.visualizationViewport(), QStringLiteral("connections"));
+        if(slicingChanged) {
+            refreshSlicingWorkflow(trajectoryChanged);
+        } else if(success) {
+            publishSharedData();
         }
-        if(success && action == spray_freeform_traj_plan::WorkflowAction::ClearTrajectoryData) {
-            clearOverlay(m_context.visualizationViewport(), QStringLiteral("frameConfiguration"));
-            clearOverlay(m_context.visualizationViewport(), QStringLiteral("trajectoryFrames"));
-            clearOverlay(m_context.visualizationViewport(), QStringLiteral("uvTrajectory"));
-        }
-        if(success && action == spray_freeform_traj_plan::WorkflowAction::GenerateTrajectory) {
-            if(m_previewUpdated) {
-                m_previewUpdated(m_renderer.makePreview(m_generalData.trajData_.trajectoryPoints_));
-            }
-            if(m_trajectoriesVisible) {
-                submitLineOverlay(m_context.visualizationViewport(), QStringLiteral("trajectoryFrames"),
-                    m_renderer.makeTrajectoryFramePreview(m_generalData.trajData_.trajectoryPoints_),
-                    m_algorithmToSceneScale);
-            }
-        }
-        if(success) publishSharedData();
         showResult(success, message);
     }
 
@@ -1142,15 +1181,19 @@ m_uvPipeline.clearModel();
         auto* upperTransitionPose = new QComboBox(dialog);
         auto* lowerTransitionPose = new QComboBox(dialog);
         const QStringList transitionPoses = {
-            QStringLiteral("默认姿态"), QStringLiteral("平滑姿态") };
+            QStringLiteral("默认姿态"),
+            QStringLiteral("对端边界姿态"),
+            QStringLiteral("平滑姿态") };
         upperTransitionPose->addItems(transitionPoses);
         lowerTransitionPose->addItems(transitionPoses);
-        upperTransitionPose->setCurrentIndex(previous.upperTransitionSmoothPose ? 1 : 0);
-        lowerTransitionPose->setCurrentIndex(previous.lowerTransitionSmoothPose ? 1 : 0);
+        upperTransitionPose->setCurrentIndex(static_cast<int>(previous.effectiveUpperTransitionPoseMode()));
+        lowerTransitionPose->setCurrentIndex(static_cast<int>(previous.effectiveLowerTransitionPoseMode()));
         form->addRow(QStringLiteral("上边界过渡点姿态"), upperTransitionPose);
         form->addRow(QStringLiteral("下边界过渡点姿态"), lowerTransitionPose);
-        upperTransitionPose->setToolTip(QStringLiteral("默认姿态跟随本端边界姿态，边界前进方向由上面的逐段/整条轨迹平均设置决定；平滑姿态采用对端边界完整姿态。"));
-        lowerTransitionPose->setToolTip(QStringLiteral("默认姿态跟随本端边界姿态，边界前进方向由上面的逐段/整条轨迹平均设置决定；平滑姿态采用对端边界完整姿态。"));
+        const QString transitionPoseTip = QStringLiteral(
+            "默认姿态跟随本端边界姿态；对端边界姿态采用同一条轨迹对端边界完整姿态；平滑姿态在相邻两趟离开/进入边界点之间按四元数 SLERP 均匀分配过渡点姿态。");
+        upperTransitionPose->setToolTip(transitionPoseTip);
+        lowerTransitionPose->setToolTip(transitionPoseTip);
         auto* upperTransitionOffset = new QComboBox(dialog);
         auto* lowerTransitionOffset = new QComboBox(dialog);
         const QStringList transitionOffsets = {
@@ -1247,41 +1290,18 @@ m_uvPipeline.clearModel();
         connect(forward, qOverload<int>(&QComboBox::currentIndexChanged), dialog, updatePreview);
         connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-        connect(dialog, &QDialog::finished, this, [this, dialog, normal, forward, normalDirectionMode, forwardDirectionMode, boundaryNormalDirectionSign, upperTransitionPose, lowerTransitionPose, upperTransitionOffset, lowerTransitionOffset, upperNormal, lowerNormal, updatePreview](int result) {
+        connect(dialog, &QDialog::finished, this, [this, dialog, normal, forward, normalDirectionMode, forwardDirectionMode, boundaryNormalDirectionSign, upperTransitionPose, lowerTransitionPose, upperTransitionOffset, lowerTransitionOffset, upperNormal, lowerNormal](int result) {
         dialog->setObjectName(QString());
         clearOverlay(m_context.visualizationViewport(), QStringLiteral("frameConfiguration"));
         if(result != QDialog::Accepted) return;
         auto& trajectory = m_generalData.trajData_;
-        const Eigen::Matrix3d currentMapping = ModelTrajPlan::trajectoryFrameMapping(
-            trajectory.generationParams_.normalAxis, trajectory.generationParams_.forwardAxis);
-        const Eigen::Matrix3d delta = currentMapping.transpose() * ModelTrajPlan::trajectoryFrameMapping(normal->currentIndex(), forward->currentIndex());
-        const auto remap = [&delta](auto& point) {
-            point.pose.template block<3, 3>(0, 0) = (point.pose.template block<3, 3>(0, 0) * delta).eval();
-        };
-        for(auto& point : trajectory.trajectoryPoints_) remap(point);
-        for(auto& point : trajectory.connectionData_.connectedTrajectory_) remap(point);
-        for(auto& point : trajectory.trajectoryPointsbf_) remap(point.second);
-        for(auto& point : trajectory.trajectoryPointsaf_) remap(point.second);
-        const bool transitionPoseChanged = trajectory.generationParams_.upperTransitionSmoothPose != (upperTransitionPose->currentIndex() == 1)
-            || trajectory.generationParams_.lowerTransitionSmoothPose != (lowerTransitionPose->currentIndex() == 1)
-            || trajectory.generationParams_.upperTransitionOppositeOffset != (upperTransitionOffset->currentIndex() == 1)
-            || trajectory.generationParams_.lowerTransitionOppositeOffset != (lowerTransitionOffset->currentIndex() == 1)
-            || trajectory.generationParams_.upperTransitionNormalOffset != upperNormal.enabled->isChecked()
-            || trajectory.generationParams_.upperTransitionFollowSprayDistance != upperNormal.follow->isChecked()
-            || trajectory.generationParams_.upperTransitionSprayDistance != upperNormal.distance->value()
-            || trajectory.generationParams_.lowerTransitionNormalOffset != lowerNormal.enabled->isChecked()
-            || trajectory.generationParams_.lowerTransitionFollowSprayDistance != lowerNormal.follow->isChecked()
-            || trajectory.generationParams_.lowerTransitionSprayDistance != lowerNormal.distance->value();
-        const bool forwardDirectionModeChanged = trajectory.generationParams_.forwardDirectionMode != forwardDirectionMode->currentIndex();
-        const bool normalDirectionModeChanged = trajectory.generationParams_.normalDirectionMode != normalDirectionMode->currentIndex();
         const int selectedBoundaryNormalSign = boundaryNormalDirectionSign->currentData().toInt() < 0 ? -1 : 1;
-        const bool boundaryNormalDirectionSignChanged = trajectory.generationParams_.boundaryNormalDirectionSign != selectedBoundaryNormalSign;
-        trajectory.generationParams_.upperTransitionSmoothPose = upperTransitionPose->currentIndex() == 1;
+        trajectory.generationParams_.setUpperTransitionPoseMode(upperTransitionPose->currentIndex());
         trajectory.generationParams_.upperTransitionOppositeOffset = upperTransitionOffset->currentIndex() == 1;
         trajectory.generationParams_.upperTransitionNormalOffset = upperNormal.enabled->isChecked();
         trajectory.generationParams_.upperTransitionFollowSprayDistance = upperNormal.follow->isChecked();
         trajectory.generationParams_.upperTransitionSprayDistance = upperNormal.distance->value();
-        trajectory.generationParams_.lowerTransitionSmoothPose = lowerTransitionPose->currentIndex() == 1;
+        trajectory.generationParams_.setLowerTransitionPoseMode(lowerTransitionPose->currentIndex());
         trajectory.generationParams_.lowerTransitionOppositeOffset = lowerTransitionOffset->currentIndex() == 1;
         trajectory.generationParams_.lowerTransitionNormalOffset = lowerNormal.enabled->isChecked();
         trajectory.generationParams_.lowerTransitionFollowSprayDistance = lowerNormal.follow->isChecked();
@@ -1292,11 +1312,13 @@ m_uvPipeline.clearModel();
         trajectory.generationParams_.forwardDirectionMode = forwardDirectionMode->currentIndex();
         trajectory.generationParams_.boundaryNormalDirectionSign = selectedBoundaryNormalSign;
         QSettings settings;
+        settings.setValue("freeform/upperTransitionPoseMode", static_cast<int>(trajectory.generationParams_.effectiveUpperTransitionPoseMode()));
         settings.setValue("freeform/upperTransitionSmoothPose", trajectory.generationParams_.upperTransitionSmoothPose);
         settings.setValue("freeform/upperTransitionOppositeOffset", trajectory.generationParams_.upperTransitionOppositeOffset);
         settings.setValue("freeform/upperTransitionNormalOffset", trajectory.generationParams_.upperTransitionNormalOffset);
         settings.setValue("freeform/upperTransitionFollowSprayDistance", trajectory.generationParams_.upperTransitionFollowSprayDistance);
         settings.setValue("freeform/upperTransitionSprayDistance", trajectory.generationParams_.upperTransitionSprayDistance);
+        settings.setValue("freeform/lowerTransitionPoseMode", static_cast<int>(trajectory.generationParams_.effectiveLowerTransitionPoseMode()));
         settings.setValue("freeform/lowerTransitionSmoothPose", trajectory.generationParams_.lowerTransitionSmoothPose);
         settings.setValue("freeform/lowerTransitionOppositeOffset", trajectory.generationParams_.lowerTransitionOppositeOffset);
         settings.setValue("freeform/lowerTransitionNormalOffset", trajectory.generationParams_.lowerTransitionNormalOffset);
@@ -1307,41 +1329,18 @@ m_uvPipeline.clearModel();
         settings.setValue("freeform/normalDirectionMode", normalDirectionMode->currentIndex());
         settings.setValue("freeform/forwardDirectionMode", forwardDirectionMode->currentIndex());
         settings.setValue("freeform/boundaryNormalDirectionSign", selectedBoundaryNormalSign);
-        bool regenerated = false;
-        if((forwardDirectionModeChanged || boundaryNormalDirectionSignChanged || normalDirectionModeChanged) &&
-            !m_generalData.trajData_.sampledBoundaryPoints_.empty()) {
-            regenerated = m_plan.generateMATLABTrajectory(
-                m_generalData,
-                m_generalData.slicingData_.managedParams_.numTrajectories,
-                m_generalData.trajData_.generationParams_.z1Offset,
-                m_generalData.trajData_.generationParams_.z2Offset,
-                m_generalData.trajData_.generationParams_.offsetDistance);
-            if(regenerated) {
-                m_generalData.trajData_.connectionData_ = {};
-                clearOverlay(m_context.visualizationViewport(), QStringLiteral("connections"));
-                if(m_previewUpdated) m_previewUpdated(m_renderer.makePreview(m_generalData.trajData_.trajectoryPoints_));
-                if(m_trajectoriesVisible) submitLineOverlay(
-                    m_context.visualizationViewport(), QStringLiteral("trajectoryFrames"),
-                    m_renderer.makeTrajectoryFramePreview(m_generalData.trajData_.trajectoryPoints_),
-                    m_algorithmToSceneScale);
-            }
+        if(m_generalData.slicingData_.cuttingPlanes_.empty()) {
+            publishSharedData();
+            showResult(true, QStringLiteral("姿态配置已保存，下次生成轨迹时生效。"));
+            return;
         }
-        setVisualizationVisibility(m_modelVisible, m_slicesVisible, m_trajectoriesVisible, m_connectionsVisible, m_referenceLinesVisible);
-        if(!trajectory.trajectoryPoints_.empty() && m_previewUpdated) m_previewUpdated(m_renderer.makePreview(trajectory.trajectoryPoints_));
-        if(trajectory.trajectoryPoints_.empty()) updatePreview();
 
-#if BUILD_UV_TRAJ_PLAN
-m_uvPipeline.clearModel();
-#endif
-
-        publishSharedData();
-        showResult(true, regenerated
-            ? QStringLiteral("配置已保存，已按新的姿态设置重新生成轨迹；连接数据已清除，请重新连接轨迹。")
-            : normalDirectionModeChanged && !trajectory.trajectoryPoints_.empty()
-            ? QStringLiteral("配置已保存；请重新生成轨迹以应用新的法向计算方式。")
-            : transitionPoseChanged || forwardDirectionModeChanged || boundaryNormalDirectionSignChanged
-            ? QStringLiteral("配置已保存，已有轨迹姿态已更新；请重新生成轨迹以应用过渡点姿态、偏移方向及喷涂距离。")
-            : QStringLiteral("姿态配置已保存，已有轨迹姿态已更新。"));
+        QString error;
+        const bool success = regenerateSlicingTrajectory(error);
+        refreshSlicingWorkflow(true);
+        showResult(success, success
+            ? QStringLiteral("已按当前姿态配置重新生成轨迹。")
+            : QStringLiteral("姿态配置已保存。%1").arg(error));
         });
         updatePreview();
         dialog->show();
@@ -1942,8 +1941,8 @@ m_uvPipeline.clearModel();
                 showResult(false, QStringLiteral("切片层几何更新失败，已恢复上一次有效切片。请确认调整后的平面与模型相交。"));
                 return;
             }
-            clearOverlay(m_context.visualizationViewport(), QStringLiteral("connections"));
-            refreshSlicingOverlays();
+            m_plan.clearTrajectoryData(m_generalData);
+            refreshSlicingWorkflow(true);
         };
         const auto rebuildTable = [this, state, table, currentLayer, rangeLabel]() {
             const auto& planes = m_generalData.slicingData_.cuttingPlanes_;
@@ -2041,12 +2040,7 @@ m_uvPipeline.clearModel();
                     showResult(false, QStringLiteral("删除切片失败：切片数据不一致，请重新切片。"));
                     return;
                 }
-                clearOverlay(m_context.visualizationViewport(), QStringLiteral("connections"));
-                clearOverlay(m_context.visualizationViewport(), QStringLiteral("frameConfiguration"));
-                clearOverlay(m_context.visualizationViewport(), QStringLiteral("trajectoryFrames"));
-                if (m_previewCleared) m_previewCleared();
-                refreshSlicingOverlays();
-                publishSharedData();
+                refreshSlicingWorkflow(true);
                 if (m_generalData.slicingData_.cuttingPlanes_.empty()) {
                     dialog->close();
                 } else {
@@ -2120,7 +2114,9 @@ m_uvPipeline.clearModel();
                         return;
                     }
                 }
-                selectLayer(); loadSelectedPlane(); rebuildTable(); refreshSlicingOverlays();
+                m_plan.clearTrajectoryData(m_generalData);
+                selectLayer(); loadSelectedPlane(); rebuildTable();
+                refreshSlicingWorkflow(true);
             });
         connect(keepVisible, &QCheckBox::toggled, dialog, [this](bool) { refreshSlicingOverlays(); });
 

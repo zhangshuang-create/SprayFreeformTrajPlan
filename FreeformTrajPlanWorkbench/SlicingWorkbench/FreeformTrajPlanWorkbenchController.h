@@ -63,6 +63,9 @@ namespace smrobot::workbench::freeform
             bool referenceLinesVisible);
         void setTcpSettings(const FreeformTrajPlanTcpSettings& settings);
         void requestWorkflowAction(spray_freeform_traj_plan::WorkflowAction action);
+        bool ensureSlicing(QString& error);
+        bool regenerateSlicingTrajectory(QString& error);
+        void refreshSlicingWorkflow(bool trajectoryChanged);
         void showSlicingAdjustDialog();
         void showTrajectoryTransformDialog();
         void showTrajectoryFrameDialog();
